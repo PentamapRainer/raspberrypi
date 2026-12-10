@@ -36,6 +36,7 @@ git push
    git pull
 4. python3 -m venv .venv
    source .venv/bin/activate
+   venv/bin/pip install piexif   # einmalig, für GPS-Daten im Foto (EXIF)
 3. Neu starten mit
     d ~/raspberrypi
     set -a; source .env; set +a

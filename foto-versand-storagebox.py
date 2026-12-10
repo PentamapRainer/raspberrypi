@@ -10,6 +10,11 @@ import subprocess
 import shutil
 from datetime import datetime, timezone
 
+try:
+    import piexif          # für GPS-Daten im Foto (EXIF): venv/bin/pip install piexif
+except ImportError:
+    piexif = None
+
 # Optionale Einstellungen aus .env im Skriptordner laden
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ENV_FILE = os.path.join(SCRIPT_DIR, ".env")
@@ -36,6 +41,29 @@ IMAGE_WIDTH = 1920        # kleiner = weniger Datenverbrauch (z. B. 1280 x 720)
 IMAGE_HEIGHT = 1080
 IMAGE_QUALITY = 80        # JPEG-Qualität 1-100
 
+# Bildwinkel der Kamera in Grad (horizontal, vertikal, bezogen auf den ganzen Sensor).
+# None = automatisch anhand des erkannten Sensors (siehe SENSOR_FOV). Für die HQ-Kamera
+# oder eigene Objektive hier die Werte des Objektivs eintragen.
+CAMERA_HFOV_DEG = None
+CAMERA_VFOV_DEG = None
+
+# Wohin die Kamera relativ zur Fahrtrichtung schaut:
+# 0 = nach vorne, 90 = nach rechts, 180 = nach hinten, 270 = nach links
+CAMERA_MOUNT_OFFSET_DEG = 0
+
+# Unter dieser Geschwindigkeit ist der GPS-Kurs unzuverlässig und wird nicht gespeichert
+MIN_SPEED_FOR_COURSE_KMH = 2.0
+
+# Bekannte Raspberry-Pi-Kameramodule: Sensorname -> (horizontaler, vertikaler Bildwinkel)
+SENSOR_FOV = {
+    "imx708": (66.0, 41.0),             # Camera Module 3
+    "imx708_noir": (66.0, 41.0),
+    "imx708_wide": (102.0, 67.0),       # Camera Module 3 Wide
+    "imx708_wide_noir": (102.0, 67.0),
+    "imx219": (62.2, 48.8),             # Camera Module 2
+    "ov5647": (53.5, 41.4),             # Camera Module 1
+}
+
 # GPS Einstellungen
 GPS_PORT = "/dev/ttyACM0"
 BAUDRATE = 9600
@@ -53,6 +81,28 @@ altitude = None
 satellites = 0
 hdop = None          # Horizontal Dilution of Precision (aus GGA)
 accuracy_m = None    # Genauigkeit in Metern (aus GST, falls der Empfänger es sendet)
+speed_kmh = None     # Geschwindigkeit (aus RMC oder VTG)
+course_deg = None    # Kurs über Grund, 0 = Nord, 90 = Ost (aus RMC oder VTG)
+fix_quality = None   # GGA-Fix-Qualität: 1 = GPS, 2 = DGPS, 4 = RTK fix, 5 = RTK float
+fix_type = None      # GSA: 2 = 2D-Fix, 3 = 3D-Fix
+pdop = None
+vdop = None
+gps_time_utc = None  # Uhrzeit laut GPS (aus RMC)
+last_fix_time = None # time.time() des letzten gültigen GGA-Satzes
+camera_sensor = None # z. B. "imx708", wird beim Start ermittelt
+metadata_supported = True  # wird False, falls rpicam-still --metadata nicht kennt
+
+FIX_QUALITY_NAMES = {
+    1: "GPS", 2: "DGPS", 3: "PPS", 4: "RTK fix", 5: "RTK float",
+    6: "geschätzt", 7: "manuell", 8: "Simulation",
+}
+
+
+def to_float(value):
+    try:
+        return float(value) if value not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
 
 
 def format_accuracy(acc_m, hdop_value):
@@ -135,37 +185,214 @@ def distance_m(lat1, lon1, lat2, lon2):
     return 2 * r * math.asin(math.sqrt(a))
 
 
-def capture_image(path):
-    """Nimmt ein Foto mit dem Kameramodul auf. Gibt True bei Erfolg zurück."""
-    if not CAMERA_ENABLED:
-        return False
+def camera_command():
+    return shutil.which("rpicam-still") or shutil.which("libcamera-still")
 
-    cmd = shutil.which("rpicam-still") or shutil.which("libcamera-still")
+
+def detect_camera_sensor():
+    """Liest den Sensornamen der ersten Kamera aus, z. B. "imx708_wide"."""
+    cmd = camera_command()
+    if cmd is None:
+        return None
+    try:
+        r = subprocess.run([cmd, "--list-cameras"], capture_output=True, text=True, timeout=15)
+        for line in (r.stdout + r.stderr).splitlines():
+            parts = line.split(":", 1)
+            if len(parts) == 2 and parts[0].strip() == "0":
+                return parts[1].split()[0]
+    except Exception:
+        pass
+    return None
+
+
+def field_of_view(width, height):
+    """Tatsächlicher Bildwinkel (h, v, diagonal) in Grad für das gespeicherte Bildformat.
+    rpicam schneidet den Sensor auf das Seitenverhältnis des Bildes zu."""
+    if CAMERA_HFOV_DEG and CAMERA_VFOV_DEG:
+        h_deg, v_deg = CAMERA_HFOV_DEG, CAMERA_VFOV_DEG
+    elif camera_sensor in SENSOR_FOV:
+        h_deg, v_deg = SENSOR_FOV[camera_sensor]
+    else:
+        return None, None, None
+
+    th = math.tan(math.radians(h_deg) / 2)
+    tv = math.tan(math.radians(v_deg) / 2)
+    ratio = width / height
+    if ratio >= th / tv:
+        tv = th / ratio      # Bild breiter als Sensor: oben/unten wird abgeschnitten
+    else:
+        th = tv * ratio      # Bild schmaler als Sensor: links/rechts wird abgeschnitten
+
+    def deg(t):
+        return round(math.degrees(2 * math.atan(t)), 1)
+
+    return deg(th), deg(tv), deg(math.hypot(th, tv))
+
+
+def jpeg_dimensions(path):
+    """Liest Breite und Höhe direkt aus dem JPEG-Header (ohne zusätzliche Bibliothek)."""
+    try:
+        with open(path, "rb") as f:
+            if f.read(2) != b"\xff\xd8":
+                return None, None
+            while True:
+                marker = f.read(2)
+                if len(marker) < 2 or marker[0] != 0xFF:
+                    return None, None
+                if marker[1] in (0xD8, 0x01) or 0xD0 <= marker[1] <= 0xD7:
+                    continue
+                length = int.from_bytes(f.read(2), "big")
+                if marker[1] in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                                 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    f.read(1)  # Bittiefe
+                    h = int.from_bytes(f.read(2), "big")
+                    w = int.from_bytes(f.read(2), "big")
+                    return w, h
+                f.seek(length - 2, 1)
+    except Exception:
+        return None, None
+
+
+def capture_image(path):
+    """Nimmt ein Foto mit dem Kameramodul auf.
+    Gibt (Erfolg, Kamera-Metadaten als dict oder None) zurück."""
+    global metadata_supported
+
+    if not CAMERA_ENABLED:
+        return False, None
+
+    cmd = camera_command()
     if cmd is None:
         print("Kamera Fehler: rpicam-still nicht gefunden")
+        return False, None
+
+    meta_file = path + ".meta.json"
+    args = [
+        cmd, "-n",                 # ohne Vorschaufenster
+        "-t", "2000",              # 2 s für Belichtung und Autofokus
+        "--width", str(IMAGE_WIDTH),
+        "--height", str(IMAGE_HEIGHT),
+        "-q", str(IMAGE_QUALITY),
+        "-o", path,
+    ]
+
+    for with_meta in ([True, False] if metadata_supported else [False]):
+        run_args = args + (["--metadata", meta_file, "--metadata-format", "json"] if with_meta else [])
+        try:
+            subprocess.run(run_args, capture_output=True, text=True, timeout=30, check=True)
+        except subprocess.CalledProcessError as e:
+            if with_meta:
+                # Ältere rpicam-Version kennt --metadata nicht: ohne erneut versuchen
+                metadata_supported = False
+                continue
+            print("Kamera Fehler:", e.stderr.strip()[-300:])
+            return False, None
+        except Exception as e:
+            print("Kamera Fehler:", e)
+            return False, None
+
+        meta = None
+        if with_meta and os.path.exists(meta_file):
+            try:
+                with open(meta_file, encoding="utf-8") as f:
+                    meta = json.load(f)
+            except Exception:
+                pass
+            os.remove(meta_file)
+        return True, meta
+
+    return False, None
+
+
+def camera_settings(meta):
+    """Wichtigste Aufnahmewerte aus den rpicam-Metadaten."""
+    if not meta:
+        return {}
+    exposure_us = meta.get("ExposureTime")
+    gain = meta.get("AnalogueGain")
+    lens = meta.get("LensPosition")  # Dioptrien, 0 = unendlich
+    return {
+        "belichtungszeit_s": round(exposure_us / 1e6, 6) if exposure_us else None,
+        "belichtungszeit_text": f"1/{round(1e6 / exposure_us)} s" if exposure_us else None,
+        "iso_ca": round(gain * 100) if gain else None,
+        "helligkeit_lux": round(meta["Lux"], 1) if meta.get("Lux") is not None else None,
+        "farbtemperatur_k": meta.get("ColourTemperature"),
+        "fokus_distanz_m": (round(1 / lens, 2) if lens else "unendlich") if lens is not None else None,
+    }
+
+
+def _rational(value, precision=100):
+    return (int(round(abs(value) * precision)), precision)
+
+
+def _dms(value):
+    """Dezimalgrad -> EXIF-Grad/Minuten/Sekunden."""
+    value = abs(value)
+    deg = int(value)
+    minutes = int((value - deg) * 60)
+    seconds = (value - deg - minutes / 60) * 3600
+    return ((deg, 1), (minutes, 1), _rational(seconds, 10000))
+
+
+def write_exif_gps(path, utc_time, course, view_dir):
+    """Schreibt Position, Höhe, Zeit, Geschwindigkeit und Richtung in die EXIF-Daten
+    des Fotos. Vorhandene Kamera-EXIF-Daten (Belichtung usw.) bleiben erhalten.
+    Gibt True bei Erfolg zurück."""
+    if piexif is None:
         return False
 
+    gps = {
+        piexif.GPSIFD.GPSVersionID: (2, 3, 0, 0),
+        piexif.GPSIFD.GPSLatitudeRef: "N" if latitude >= 0 else "S",
+        piexif.GPSIFD.GPSLatitude: _dms(latitude),
+        piexif.GPSIFD.GPSLongitudeRef: "E" if longitude >= 0 else "W",
+        piexif.GPSIFD.GPSLongitude: _dms(longitude),
+        piexif.GPSIFD.GPSTimeStamp: ((utc_time.hour, 1), (utc_time.minute, 1), (utc_time.second, 1)),
+        piexif.GPSIFD.GPSDateStamp: utc_time.strftime("%Y:%m:%d"),
+        piexif.GPSIFD.GPSSatellites: str(satellites),
+        piexif.GPSIFD.GPSMapDatum: "WGS-84",
+    }
+    if altitude is not None:
+        gps[piexif.GPSIFD.GPSAltitudeRef] = 0 if altitude >= 0 else 1
+        gps[piexif.GPSIFD.GPSAltitude] = _rational(altitude)
+    if fix_type in (2, 3):
+        gps[piexif.GPSIFD.GPSMeasureMode] = str(fix_type)
+    if hdop is not None:
+        gps[piexif.GPSIFD.GPSDOP] = _rational(hdop)
+    if speed_kmh is not None:
+        gps[piexif.GPSIFD.GPSSpeedRef] = "K"
+        gps[piexif.GPSIFD.GPSSpeed] = _rational(speed_kmh)
+    if course is not None:
+        gps[piexif.GPSIFD.GPSTrackRef] = "T"
+        gps[piexif.GPSIFD.GPSTrack] = _rational(course)
+    if view_dir is not None:
+        gps[piexif.GPSIFD.GPSImgDirectionRef] = "T"
+        gps[piexif.GPSIFD.GPSImgDirection] = _rational(view_dir)
+
     try:
-        subprocess.run(
-            [
-                cmd, "-n",                 # ohne Vorschaufenster
-                "-t", "2000",              # 2 s für Belichtung und Autofokus
-                "--width", str(IMAGE_WIDTH),
-                "--height", str(IMAGE_HEIGHT),
-                "-q", str(IMAGE_QUALITY),
-                "-o", path,
-            ],
-            capture_output=True, text=True, timeout=30, check=True
-        )
+        exif = piexif.load(path)
+        exif["GPS"] = gps
+        try:
+            exif_bytes = piexif.dump(exif)
+        except Exception:
+            # Ungewöhnliche Kamera-Tags, die piexif nicht schreiben kann: nur das Nötigste behalten
+            exif_bytes = piexif.dump({"0th": exif.get("0th", {}), "GPS": gps})
+        piexif.insert(exif_bytes, path)
         return True
-    except subprocess.CalledProcessError as e:
-        print("Kamera Fehler:", e.stderr.strip()[-300:])
     except Exception as e:
-        print("Kamera Fehler:", e)
-    return False
+        print("EXIF Fehler:", e)
+        return False
 
 
-def create_record(trigger_text):
+def cpu_temperature():
+    try:
+        with open("/sys/class/thermal/thermal_zone0/temp") as f:
+            return round(int(f.read().strip()) / 1000, 1)
+    except Exception:
+        return None
+
+
+def create_record(trigger_text, record_no, moved_m):
     """Macht Foto + JSON-Datei in der lokalen Warteschlange."""
     now_local = datetime.now().astimezone()
     lat_str = f"{latitude:.5f}"
@@ -177,8 +404,22 @@ def create_record(trigger_text):
     image_file = os.path.join(day_dir, base + ".jpg")
     json_file = os.path.join(day_dir, base + ".json")
 
-    has_image = capture_image(image_file)
+    has_image, cam_meta = capture_image(image_file)
     acc, acc_source = accuracy_value(accuracy_m, hdop)
+
+    # Kurs nur bei Bewegung sinnvoll, im Stand springt er zufällig herum
+    moving = speed_kmh is not None and speed_kmh >= MIN_SPEED_FOR_COURSE_KMH
+    course = round(course_deg, 1) if moving and course_deg is not None else None
+    view_dir = round((course + CAMERA_MOUNT_OFFSET_DEG) % 360, 1) if course is not None else None
+
+    img_w = img_h = img_bytes = None
+    exif_gps = False
+    if has_image:
+        exif_gps = write_exif_gps(image_file, now_local.astimezone(timezone.utc), course, view_dir)
+        img_w, img_h = jpeg_dimensions(image_file)
+        img_w, img_h = img_w or IMAGE_WIDTH, img_h or IMAGE_HEIGHT
+        img_bytes = os.path.getsize(image_file)   # nach dem EXIF-Schreiben messen
+    fov_h, fov_v, fov_d = field_of_view(img_w, img_h) if has_image else (None, None, None)
 
     data = {
         "zeit": now_local.isoformat(timespec="seconds"),
@@ -189,12 +430,34 @@ def create_record(trigger_text):
         "genauigkeit_m": acc,
         "genauigkeit_quelle": acc_source,
         "hdop": hdop,
+        "pdop": pdop,
+        "vdop": vdop,
         "satelliten": satellites,
+        "fix_art": {2: "2D", 3: "3D"}.get(fix_type),
+        "fix_qualitaet": FIX_QUALITY_NAMES.get(fix_quality),
+        "fix_alter_s": round(time.time() - last_fix_time, 1) if last_fix_time else None,
+        "gps_zeit_utc": gps_time_utc,
+        "geschwindigkeit_kmh": round(speed_kmh, 1) if speed_kmh is not None else None,
+        "kurs_grad": course,
+        "kamera_blickrichtung_grad": view_dir,
+        "strecke_seit_letzter_aufnahme_m": round(moved_m, 1) if moved_m is not None else None,
+        "aufnahme_nr": record_no,
         "ausloeser": trigger_text,
         "verbindung": get_connection_text(),
         "bild": base + ".jpg" if has_image else None,
-        "bild_breite": IMAGE_WIDTH if has_image else None,
-        "bild_hoehe": IMAGE_HEIGHT if has_image else None,
+        "bild_breite": img_w,
+        "bild_hoehe": img_h,
+        "bild_groesse_kb": round(img_bytes / 1024, 1) if img_bytes else None,
+        "bild_qualitaet": IMAGE_QUALITY if has_image else None,
+        "bild_exif_gps": exif_gps,
+        "kamera_sensor": camera_sensor if has_image else None,
+        "kamera_montage_grad": CAMERA_MOUNT_OFFSET_DEG,
+        "bildwinkel_horizontal_grad": fov_h,
+        "bildwinkel_vertikal_grad": fov_v,
+        "bildwinkel_diagonal_grad": fov_d,
+        **camera_settings(cam_meta),
+        "geraet": socket.gethostname(),
+        "cpu_temperatur_c": cpu_temperature(),
         "google_maps": f"https://www.google.com/maps?q={lat_str},{lon_str}",
     }
 
@@ -282,6 +545,15 @@ try:
     print(f"Modus: {'alle ' + str(DISTANCE_M) + ' m' if SEND_MODE == 'distance' else 'alle ' + str(INTERVAL) + ' s'}")
     print(f"Ziel: {STORAGEBOX_USER}@{STORAGEBOX_HOST}:{REMOTE_DIR}/")
 
+    if CAMERA_ENABLED:
+        camera_sensor = detect_camera_sensor()
+        fov = field_of_view(IMAGE_WIDTH, IMAGE_HEIGHT)
+        print(f"Kamera: {camera_sensor or 'nicht erkannt'}, Bildwinkel: "
+              + (f"{fov[0]}° x {fov[1]}°" if fov[0] else "unbekannt (CAMERA_HFOV_DEG/VFOV_DEG setzen)"))
+        if piexif is None:
+            print("Hinweis: piexif fehlt, Fotos bekommen keine GPS-EXIF-Daten "
+                  "(installieren mit: venv/bin/pip install piexif)")
+
     # Reste vom letzten Lauf hochladen
     pending = upload_pending()
     if pending:
@@ -294,6 +566,7 @@ try:
     last_wait_msg = 0
     last_sent_lat = None
     last_sent_lon = None
+    record_no = 0
 
     while True:
 
@@ -314,6 +587,35 @@ try:
                         altitude = float(msg.altitude) if msg.altitude else None
                         satellites = int(msg.num_sats or 0)
                         hdop = float(msg.horizontal_dil) if msg.horizontal_dil else None
+                        fix_quality = int(msg.gps_qual)
+                        last_fix_time = time.time()
+
+                elif isinstance(msg, pynmea2.types.talker.RMC):
+
+                    if msg.status == "A":
+                        knots = to_float(msg.spd_over_grnd)
+                        if knots is not None:
+                            speed_kmh = knots * 1.852
+                        course_deg = to_float(msg.true_course)
+                        if msg.datestamp and msg.timestamp:
+                            gps_time_utc = datetime.combine(
+                                msg.datestamp, msg.timestamp
+                            ).replace(tzinfo=timezone.utc).isoformat(timespec="seconds")
+
+                elif isinstance(msg, pynmea2.types.talker.VTG):
+
+                    kmh = to_float(msg.spd_over_grnd_kmph)
+                    if kmh is not None:
+                        speed_kmh = kmh
+                    track = to_float(msg.true_track)
+                    if track is not None:
+                        course_deg = track
+
+                elif isinstance(msg, pynmea2.types.talker.GSA):
+
+                    fix_type = int(msg.mode_fix_type) if msg.mode_fix_type else None
+                    pdop = to_float(msg.pdop)
+                    vdop = to_float(msg.vdop)
 
                 elif isinstance(msg, pynmea2.types.talker.GST):
 
@@ -344,13 +646,15 @@ try:
         # Prüfen, ob eine Aufnahme fällig ist
         due = False
         trigger_text = ""
+        moved = None
+        if last_sent_lat is not None:
+            moved = distance_m(last_sent_lat, last_sent_lon, latitude, longitude)
 
         if SEND_MODE == "distance":
             if last_sent_lat is None:
                 due = True
                 trigger_text = "erste Position nach dem Start"
             else:
-                moved = distance_m(last_sent_lat, last_sent_lon, latitude, longitude)
                 if moved >= DISTANCE_M and now - last_record >= MIN_PAUSE:
                     due = True
                     trigger_text = f"{moved:.0f} m seit letzter Aufnahme (Schwelle {DISTANCE_M} m)"
@@ -366,7 +670,8 @@ try:
             print("Neue Position:")
             print(f"{latitude:.5f}, {longitude:.5f}  Genauigkeit: {accuracy_text}  ({trigger_text})")
 
-            create_record(trigger_text)
+            record_no += 1
+            create_record(trigger_text, record_no, moved)
             pending = upload_pending()
             if pending:
                 print(f"{pending} Datensatz/-sätze warten auf Upload (keine Verbindung?).")
