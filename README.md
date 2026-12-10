@@ -41,6 +41,7 @@ git push
     set -a; source .env; set +a
     venv/bin/python gps-versand-mail.py
     venv/bin/python foto-versand-mail.py
+    venv/bin/python foto-versand-storagebox.py
 
 ## GPS-Skript starten
 cd rasperrypi
@@ -52,8 +53,5 @@ CTRL + C
 ## Raspberry Pi herunterfahren
 sudo shutdown now
 
-# GPS-Tracker
-mkdir -p ~/gps-tracker && cd ~/gps-tracker
-python3 -m venv venv
-source venv/bin/activate
-pip install pyserial pynmea2
+# Bilder aud Storage-Box überprüfen
+echo "ls gps-fotos/*" | sftp -P 23 u692247@u692247.your-storagebox.de
