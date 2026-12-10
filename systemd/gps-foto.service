@@ -1,0 +1,21 @@
+# GPS-Foto-Tracker: startet automatisch, sobald der Raspberry Pi Strom hat
+# Einrichtung: siehe README.md, Abschnitt "Automatischer Start"
+[Unit]
+Description=GPS-Foto-Tracker (Upload auf die Storage Box)
+# Nicht auf das Netz warten: das Skript sammelt Fotos auch offline und lädt später hoch
+After=time-sync.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/raspberrypi
+ExecStart=/home/pi/raspberrypi/start-storagebox.sh
+# Bei Absturz (z. B. GPS-Empfänger noch nicht bereit) nach 10 s erneut starten
+Restart=always
+RestartSec=10
+# Strg+C-Verhalten beim Stoppen: sauber beenden
+KillSignal=SIGINT
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

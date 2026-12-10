@@ -8,7 +8,7 @@ import json
 import socket
 import subprocess
 import shutil
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 try:
     import piexif          # für GPS-Daten im Foto (EXIF): venv/bin/pip install piexif
@@ -32,8 +32,18 @@ STORAGEBOX_HOST = os.environ.get("STORAGEBOX_HOST", f"{STORAGEBOX_USER}.your-sto
 STORAGEBOX_PORT = 23
 REMOTE_DIR = "gps-fotos"          # Zielordner auf der Storage Box, darunter ein Ordner pro Tag
 
+# Aufnahme-Einstellungen aus der Web-App (Einstellungen -> GPS-Kamera):
+# Die Web-App legt sie als gps-config.json in REMOTE_CONFIG_DIR ab. Das Skript holt die Datei bei
+# jedem Upload (spätestens alle EXCHANGE_INTERVAL Sekunden) ab und legt dort seinen Status als
+# status-<geraet>.json ab. Die zuletzt geholte Einstellung bleibt lokal gespeichert und gilt
+# auch nach einem Neustart ohne Netz.
+REMOTE_CONFIG_DIR = "gps-config"
+REMOTE_CONFIG_FILE = "gps-config.json"
+
 # Lokale Warteschlange: Fotos bleiben hier, bis der Upload geklappt hat
 QUEUE_DIR = os.path.join(SCRIPT_DIR, "upload-queue")
+LOCAL_CONFIG_FILE = os.path.join(SCRIPT_DIR, "gps-config.json")
+LOCAL_STATUS_FILE = os.path.join(SCRIPT_DIR, ".status.json")
 
 # Kamera Einstellungen
 CAMERA_ENABLED = True
@@ -68,12 +78,18 @@ SENSOR_FOV = {
 GPS_PORT = "/dev/ttyACM0"
 BAUDRATE = 9600
 
-# Versand-Auslöser
-SEND_MODE = "time"        # "time" = nach Zeit, "distance" = nach zurückgelegter Strecke
-INTERVAL = 60             # Sekunden zwischen zwei Aufnahmen (bei SEND_MODE = "time")
-DISTANCE_M = 25           # Meter zwischen zwei Aufnahmen (bei SEND_MODE = "distance")
-MIN_PAUSE = 10            # Mindestabstand in Sekunden bei "distance"
-RETRY_INTERVAL = 120      # alle x Sekunden Upload noch wartender Dateien erneut versuchen
+# Versand-Auslöser (Startwerte – werden von der Einstellung aus der Web-App überschrieben)
+CAPTURE_ACTIVE = True     # False = keine Fotos (Status und Einstellungen werden weiter ausgetauscht)
+SEND_MODE = "time"        # "time" = nach Zeit, "distance" = nach Strecke, "both" = was zuerst eintritt
+INTERVAL = 60             # Sekunden zwischen zwei Aufnahmen (bei "time"/"both")
+DISTANCE_M = 25           # Meter zwischen zwei Aufnahmen (bei "distance"/"both")
+MIN_PAUSE = 10            # Mindestabstand in Sekunden bei Auslösung nach Strecke
+MIN_SPEED_FOR_DISTANCE_KMH = 2.0  # darunter keine Auslösung nach Strecke (GPS-Springen im Stand)
+EXCHANGE_INTERVAL = 120   # spätestens alle x Sekunden: wartende Uploads, Einstellung holen, Status senden
+config_version = None     # Version der aktiven Einstellung aus der Web-App (None = Startwerte oben)
+
+# Namen der Modi in den JSON-Dateien
+MODE_NAMES = {"time": "zeit", "distance": "strecke", "both": "beides"}
 
 latitude = None
 longitude = None
@@ -88,6 +104,14 @@ fix_type = None      # GSA: 2 = 2D-Fix, 3 = 3D-Fix
 pdop = None
 vdop = None
 gps_time_utc = None  # Uhrzeit laut GPS (aus RMC)
+gps_clock = None     # (GPS-Zeit als datetime UTC, time.monotonic() beim Empfang) für now()
+clock_source = None  # zuletzt verwendete Uhr: "System" oder "GPS" (für die Meldung beim Wechsel)
+
+# Weicht die Systemuhr mehr als so viele Sekunden von der GPS-Zeit ab, wird die GPS-Zeit verwendet.
+# Der Pi hat keine eingebaute Uhr: nach dem Einschalten läuft die Systemuhr ab dem Stand beim letzten
+# Ausschalten weiter, bis sie übers Netz gestellt wird.
+CLOCK_MAX_DIFF_S = 5
+GPS_CLOCK_MAX_AGE_S = 600   # GPS-Zeit nur verwenden, wenn die letzte RMC-Meldung nicht älter ist
 last_fix_time = None # time.time() des letzten gültigen GGA-Satzes
 camera_sensor = None # z. B. "imx708", wird beim Start ermittelt
 metadata_supported = True  # wird False, falls rpicam-still --metadata nicht kennt
@@ -384,6 +408,28 @@ def write_exif_gps(path, utc_time, course, view_dir):
         return False
 
 
+def now():
+    """Aktuelle Zeit (mit lokaler Zeitzone): Systemuhr, solange sie stimmt, sonst GPS-Zeit.
+    Gibt (datetime, Quelle) zurück, Quelle = "System" oder "GPS"."""
+    global clock_source
+    system = datetime.now().astimezone()
+    source, result = "System", system
+    if gps_clock is not None:
+        gps_dt, mono = gps_clock
+        age = time.monotonic() - mono
+        if age <= GPS_CLOCK_MAX_AGE_S:
+            gps_now = (gps_dt + timedelta(seconds=age)).astimezone()
+            diff = (system - gps_now).total_seconds()
+            if abs(diff) > CLOCK_MAX_DIFF_S:
+                source, result = "GPS", gps_now
+                if clock_source != "GPS":
+                    print(f"Systemuhr weicht {diff:+.0f} s von der GPS-Zeit ab – verwende GPS-Zeit.")
+            elif clock_source == "GPS":
+                print("Systemuhr stimmt wieder – verwende Systemzeit.")
+    clock_source = source
+    return result, source
+
+
 def cpu_temperature():
     try:
         with open("/sys/class/thermal/thermal_zone0/temp") as f:
@@ -394,7 +440,7 @@ def cpu_temperature():
 
 def create_record(trigger_text, record_no, moved_m):
     """Macht Foto + JSON-Datei in der lokalen Warteschlange."""
-    now_local = datetime.now().astimezone()
+    now_local, time_source = now()
     lat_str = f"{latitude:.5f}"
     lon_str = f"{longitude:.5f}"
     base = f"gps_{now_local:%Y%m%d_%H%M%S}_{lat_str}_{lon_str}"
@@ -424,6 +470,7 @@ def create_record(trigger_text, record_no, moved_m):
     data = {
         "zeit": now_local.isoformat(timespec="seconds"),
         "zeit_utc": now_local.astimezone(timezone.utc).isoformat(timespec="seconds"),
+        "zeit_quelle": time_source,
         "breitengrad": round(latitude, 5),
         "laengengrad": round(longitude, 5),
         "hoehe_m": altitude,
@@ -443,6 +490,8 @@ def create_record(trigger_text, record_no, moved_m):
         "strecke_seit_letzter_aufnahme_m": round(moved_m, 1) if moved_m is not None else None,
         "aufnahme_nr": record_no,
         "ausloeser": trigger_text,
+        "aufnahme_modus": MODE_NAMES[SEND_MODE],
+        "einstellungen_version": config_version,
         "verbindung": get_connection_text(),
         "bild": base + ".jpg" if has_image else None,
         "bild_breite": img_w,
@@ -468,62 +517,167 @@ def create_record(trigger_text, record_no, moved_m):
     print(f"Gespeichert: {base} (Foto: {'ja' if has_image else 'nein'})")
 
 
+def apply_config(path):
+    """Übernimmt eine Einstellungsdatei aus der Web-App. Gibt True zurück, wenn sich etwas geändert hat.
+    Ungültige Werte werden ignoriert, die bisherige Einstellung bleibt dann aktiv."""
+    global CAPTURE_ACTIVE, SEND_MODE, INTERVAL, DISTANCE_M, MIN_PAUSE, MIN_SPEED_FOR_DISTANCE_KMH, config_version
+
+    try:
+        with open(path, encoding="utf-8") as f:
+            cfg = json.load(f)
+        modes = {v: k for k, v in MODE_NAMES.items()}
+        mode = modes[cfg["modus"]]
+        interval = int(cfg["intervall_s"])
+        distance = int(cfg["abstand_m"])
+        pause = int(cfg.get("min_pause_s", MIN_PAUSE))
+        min_speed = float(cfg.get("min_geschwindigkeit_kmh", MIN_SPEED_FOR_DISTANCE_KMH))
+        version = int(cfg["version"])
+        active = cfg.get("aktiv", True) is not False
+        if not (5 <= interval <= 3600 and 1 <= distance <= 10000 and 0 <= pause <= 3600 and min_speed >= 0):
+            raise ValueError("Wert außerhalb des erlaubten Bereichs")
+    except Exception as e:
+        print("Einstellung aus der Web-App ungültig, bleibe bei der bisherigen:", e)
+        return False
+
+    new = (active, mode, interval, distance, pause, min_speed, version)
+    old = (CAPTURE_ACTIVE, SEND_MODE, INTERVAL, DISTANCE_M, MIN_PAUSE, MIN_SPEED_FOR_DISTANCE_KMH, config_version)
+    if new == old:
+        return False
+    CAPTURE_ACTIVE, SEND_MODE, INTERVAL, DISTANCE_M, MIN_PAUSE, MIN_SPEED_FOR_DISTANCE_KMH, config_version = new
+    print(f"Einstellung Version {version} übernommen: {mode_text()}")
+    return True
+
+
+def mode_text():
+    if not CAPTURE_ACTIVE:
+        return "Aufnahme pausiert"
+    parts = []
+    if SEND_MODE in ("time", "both"):
+        parts.append(f"alle {INTERVAL} s")
+    if SEND_MODE in ("distance", "both"):
+        parts.append(f"alle {DISTANCE_M} m (ab {MIN_SPEED_FOR_DISTANCE_KMH:g} km/h, mind. {MIN_PAUSE} s Pause)")
+    return " oder ".join(parts)
+
+
+def write_status_file():
+    """Status für die Web-App (wird beim nächsten Upload als status-<geraet>.json abgelegt)."""
+    acc, _ = accuracy_value(accuracy_m, hdop)
+    fix = latitude is not None and last_fix_time is not None and time.time() - last_fix_time < 10
+    status = {
+        "geraet": socket.gethostname(),
+        "zeit": now()[0].isoformat(timespec="seconds"),
+        "zeit_quelle": clock_source,
+        "gestartet": started_at,
+        "einstellungen_version": config_version,
+        "aktiv": CAPTURE_ACTIVE,
+        "modus": MODE_NAMES[SEND_MODE],
+        "intervall_s": INTERVAL,
+        "abstand_m": DISTANCE_M,
+        "min_pause_s": MIN_PAUSE,
+        "min_geschwindigkeit_kmh": MIN_SPEED_FOR_DISTANCE_KMH,
+        "gps_fix": fix,
+        "satelliten": satellites if fix else None,
+        "genauigkeit_m": acc if fix else None,
+        "breitengrad": round(latitude, 5) if fix else None,
+        "laengengrad": round(longitude, 5) if fix else None,
+        "geschwindigkeit_kmh": round(speed_kmh, 1) if fix and speed_kmh is not None else None,
+        "aufnahmen_seit_start": record_no,
+        "letzte_aufnahme": last_record_at,
+        "letzter_upload": last_upload_at,
+        "warteschlange": pending_after_upload,   # nach dem letzten Upload-Versuch noch nicht übertragen
+        "kamera_sensor": camera_sensor,
+        "verbindung": get_connection_text(),
+        "cpu_temperatur_c": cpu_temperature(),
+    }
+    with open(LOCAL_STATUS_FILE, "w", encoding="utf-8") as f:
+        json.dump(status, f, ensure_ascii=False, indent=2)
+
+
+def status_remote_name():
+    host = "".join(c if c.isalnum() or c in "-_." else "_" for c in socket.gethostname())
+    return f"status-{host}.json"
+
+
 def upload_pending():
-    """Lädt alle wartenden Dateien per SFTP hoch und löscht sie danach lokal.
+    """Eine SFTP-Sitzung für alles: wartende Fotos hochladen (danach lokal löschen), Status ablegen,
+    Einstellung aus der Web-App holen und übernehmen.
     Gibt die Anzahl der noch wartenden Datensätze zurück."""
-    if not os.path.isdir(QUEUE_DIR):
-        return 0
+    global last_exchange, last_upload_at, pending_after_upload
+    last_exchange = time.time()
 
-    for day in sorted(os.listdir(QUEUE_DIR)):
-        day_dir = os.path.join(QUEUE_DIR, day)
-        if not os.path.isdir(day_dir):
-            continue
+    batch = [f"-mkdir {REMOTE_DIR}", f"-mkdir {REMOTE_CONFIG_DIR}"]
+    uploaded = []   # (lokaler Pfad, ist JSON)
+    if os.path.isdir(QUEUE_DIR):
+        for day in sorted(os.listdir(QUEUE_DIR)):
+            day_dir = os.path.join(QUEUE_DIR, day)
+            if not os.path.isdir(day_dir):
+                continue
 
-        json_files = sorted(f for f in os.listdir(day_dir) if f.endswith(".json"))
-        if not json_files:
-            try:
-                os.rmdir(day_dir)
-            except OSError:
-                pass
-            continue
+            json_files = sorted(f for f in os.listdir(day_dir) if f.endswith(".json"))
+            if not json_files:
+                try:
+                    os.rmdir(day_dir)
+                except OSError:
+                    pass
+                continue
 
-        # Bild zuerst, JSON danach: die WebApp sieht einen Datensatz erst, wenn er komplett ist
-        files = []
-        for j in json_files:
-            jpg = j[:-5] + ".jpg"
-            if os.path.exists(os.path.join(day_dir, jpg)):
-                files.append(jpg)
-            files.append(j)
+            batch.append(f"-mkdir {REMOTE_DIR}/{day}")
+            # Bild zuerst, JSON danach: die WebApp sieht einen Datensatz erst, wenn er komplett ist
+            for j in json_files:
+                for name in (j[:-5] + ".jpg", j):
+                    local = os.path.join(day_dir, name)
+                    if os.path.exists(local):
+                        batch.append(f'put "{local}" "{REMOTE_DIR}/{day}/{name}"')
+                        uploaded.append((local, name.endswith(".json")))
 
-        batch = [f"-mkdir {REMOTE_DIR}", f"-mkdir {REMOTE_DIR}/{day}"]
-        for name in files:
-            batch.append(f'put "{os.path.join(day_dir, name)}" "{REMOTE_DIR}/{day}/{name}"')
+    # Status und Einstellung: Fehler hier ("-") sollen den Foto-Upload nicht abbrechen
+    try:
+        write_status_file()
+        batch.append(f'-put "{LOCAL_STATUS_FILE}" "{REMOTE_CONFIG_DIR}/{status_remote_name()}"')
+    except Exception as e:
+        print("Status Fehler:", e)
+    download = LOCAL_CONFIG_FILE + ".download"
+    if os.path.exists(download):
+        os.remove(download)
+    batch.append(f'-get "{REMOTE_CONFIG_DIR}/{REMOTE_CONFIG_FILE}" "{download}"')
 
-        try:
-            result = subprocess.run(
-                [
-                    "sftp", "-b", "-",
-                    "-P", str(STORAGEBOX_PORT),
-                    "-o", "BatchMode=yes",
-                    "-o", "ConnectTimeout=15",
-                    f"{STORAGEBOX_USER}@{STORAGEBOX_HOST}",
-                ],
-                input="\n".join(batch) + "\n",
-                capture_output=True, text=True, timeout=300
-            )
-        except Exception as e:
-            print("Upload Fehler:", e)
-            return count_pending()
-
-        if result.returncode != 0:
+    try:
+        result = subprocess.run(
+            [
+                "sftp", "-b", "-",
+                "-P", str(STORAGEBOX_PORT),
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=15",
+                f"{STORAGEBOX_USER}@{STORAGEBOX_HOST}",
+            ],
+            input="\n".join(batch) + "\n",
+            capture_output=True, text=True, timeout=300
+        )
+        ok = result.returncode == 0
+        if not ok:
             print("Upload Fehler:", result.stderr.strip()[-300:])
-            return count_pending()
+    except Exception as e:
+        print("Upload Fehler:", e)
+        ok = False
 
-        for name in files:
-            os.remove(os.path.join(day_dir, name))
-        print(f"Hochgeladen: {len(json_files)} Datensatz/-sätze nach {REMOTE_DIR}/{day}")
+    if ok:
+        for local, _ in uploaded:
+            os.remove(local)
+        records = sum(1 for _, is_json in uploaded if is_json)
+        if records:
+            print(f"Hochgeladen: {records} Datensatz/-sätze nach {REMOTE_DIR}/")
+        last_upload_at = now()[0].isoformat(timespec="seconds")
 
-    return count_pending()
+    # Neue Einstellung übernehmen und lokal für den nächsten Start behalten
+    if os.path.exists(download):
+        if apply_config(download):
+            os.replace(download, LOCAL_CONFIG_FILE)
+            last_exchange = 0   # gleich nochmal melden, damit die Web-App die neue Version sieht
+        else:
+            os.remove(download)
+
+    pending_after_upload = count_pending()
+    return pending_after_upload
 
 
 def count_pending():
@@ -538,11 +692,23 @@ def count_pending():
 
 print("GPS-Foto-Tracker (Storage Box) gestartet ...")
 
-try:
-    if SEND_MODE not in ("time", "distance"):
-        raise SystemExit(f'Ungültiger SEND_MODE "{SEND_MODE}" – erlaubt sind "time" oder "distance".')
+started_at = datetime.now().astimezone().isoformat(timespec="seconds")
+record_no = 0
+last_record = 0
+last_record_at = None
+last_upload_at = None
+last_exchange = 0
+pending_after_upload = 0
 
-    print(f"Modus: {'alle ' + str(DISTANCE_M) + ' m' if SEND_MODE == 'distance' else 'alle ' + str(INTERVAL) + ' s'}")
+try:
+    if SEND_MODE not in MODE_NAMES:
+        raise SystemExit(f'Ungültiger SEND_MODE "{SEND_MODE}" – erlaubt sind "time", "distance" oder "both".')
+
+    # Zuletzt aus der Web-App geholte Einstellung (gilt auch ohne Netz)
+    if os.path.exists(LOCAL_CONFIG_FILE):
+        apply_config(LOCAL_CONFIG_FILE)
+
+    print(f"Modus: {mode_text()}" + (f" (Einstellung Version {config_version})" if config_version else " (Startwerte aus dem Skript)"))
     print(f"Ziel: {STORAGEBOX_USER}@{STORAGEBOX_HOST}:{REMOTE_DIR}/")
 
     if CAMERA_ENABLED:
@@ -554,19 +720,16 @@ try:
             print("Hinweis: piexif fehlt, Fotos bekommen keine GPS-EXIF-Daten "
                   "(installieren mit: venv/bin/pip install piexif)")
 
-    # Reste vom letzten Lauf hochladen
+    # Reste vom letzten Lauf hochladen, Einstellung holen, Status melden
     pending = upload_pending()
     if pending:
         print(f"{pending} Datensatz/-sätze warten noch auf Upload.")
 
     gps = serial.Serial(GPS_PORT, BAUDRATE, timeout=2)
 
-    last_record = 0
-    last_retry = time.time()
     last_wait_msg = 0
     last_sent_lat = None
     last_sent_lon = None
-    record_no = 0
 
     while True:
 
@@ -598,9 +761,11 @@ try:
                             speed_kmh = knots * 1.852
                         course_deg = to_float(msg.true_course)
                         if msg.datestamp and msg.timestamp:
-                            gps_time_utc = datetime.combine(
+                            gps_dt = datetime.combine(
                                 msg.datestamp, msg.timestamp
-                            ).replace(tzinfo=timezone.utc).isoformat(timespec="seconds")
+                            ).replace(tzinfo=timezone.utc)
+                            gps_time_utc = gps_dt.isoformat(timespec="seconds")
+                            gps_clock = (gps_dt, time.monotonic())
 
                 elif isinstance(msg, pynmea2.types.talker.VTG):
 
@@ -630,11 +795,10 @@ try:
 
         now = time.time()
 
-        # Wartende Uploads regelmäßig erneut versuchen (z. B. nach Funkloch)
-        if now - last_retry >= RETRY_INTERVAL:
-            last_retry = now
-            if count_pending():
-                upload_pending()
+        # Regelmäßig: wartende Uploads erneut versuchen (z. B. nach Funkloch),
+        # neue Einstellung aus der Web-App holen, Status melden – auch im Stand und ohne GPS-Fix
+        if now - last_exchange >= EXCHANGE_INTERVAL:
+            upload_pending()
 
         # Noch kein GPS-Fix: höchstens alle 10 Sekunden eine Meldung ausgeben
         if latitude is None:
@@ -650,16 +814,22 @@ try:
         if last_sent_lat is not None:
             moved = distance_m(last_sent_lat, last_sent_lon, latitude, longitude)
 
-        if SEND_MODE == "distance":
-            if last_sent_lat is None:
-                due = True
-                trigger_text = "erste Position nach dem Start"
-            else:
-                if moved >= DISTANCE_M and now - last_record >= MIN_PAUSE:
-                    due = True
-                    trigger_text = f"{moved:.0f} m seit letzter Aufnahme (Schwelle {DISTANCE_M} m)"
+        if not CAPTURE_ACTIVE:
+            pass  # pausiert über die Web-App
+
+        elif SEND_MODE in ("distance", "both") and last_sent_lat is None:
+            due = True
+            trigger_text = "erste Position nach dem Start"
+
         else:
-            if now - last_record >= INTERVAL:
+            # Nach Strecke nur bei Fahrt: im Stand springt die GPS-Position um einige Meter
+            # (ohne Geschwindigkeitsangabe vom Empfänger wird nicht geprüft)
+            moving = speed_kmh is None or speed_kmh >= MIN_SPEED_FOR_DISTANCE_KMH
+            if (SEND_MODE in ("distance", "both") and moved is not None and moved >= DISTANCE_M
+                    and moving and now - last_record >= MIN_PAUSE):
+                due = True
+                trigger_text = f"{moved:.0f} m seit letzter Aufnahme (Schwelle {DISTANCE_M} m)"
+            elif SEND_MODE in ("time", "both") and now - last_record >= INTERVAL:
                 due = True
                 trigger_text = f"Zeitintervall {INTERVAL} s"
 
@@ -677,7 +847,7 @@ try:
                 print(f"{pending} Datensatz/-sätze warten auf Upload (keine Verbindung?).")
 
             last_record = time.time()
-            last_retry = last_record
+            last_record_at = now()[0].isoformat(timespec="seconds")
             last_sent_lat = latitude
             last_sent_lon = longitude
 

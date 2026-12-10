@@ -1,0 +1,9 @@
+# Zugangsdaten und Laufzeitdateien des Pi
+.env
+.venv/
+venv/
+__pycache__/
+upload-queue/
+gps-config.json
+gps-config.json.download
+.status.json
