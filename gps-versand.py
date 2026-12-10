@@ -20,7 +20,7 @@ SMTP_PASSWORD = os.environ["SMTP_PASSWORD"]
 SENDER = SMTP_USER
 RECIPIENT = "rainer.prueller@pentamap.com"
 
-INTERVAL = 10
+INTERVAL = 60
 
 latitude = None
 longitude = None
@@ -36,8 +36,8 @@ def send_email(lat, lon, sats):
     message = f"""
 Neue GPS-Position:
 
-Breitengrad: {lat}
-Längengrad: {lon}
+Breitengrad: {lat}°
+Längengrad: {lon}°
 Satelliten: {sats}
 
 Google Maps:
@@ -89,7 +89,7 @@ try:
             except pynmea2.ParseError:
                 pass
 
-        # Alle 10 Sekunden eine E-Mail
+        # Alle 60 Sekunden eine E-Mail
         if time.time() - last_email >= INTERVAL:
 
             if latitude is not None:
