@@ -31,9 +31,9 @@ git commit -m "..."
 git push
 
 ## Änderungen auf dem Mac pullen
-1. cd ~/raspberrypi
+1. Skript mit Strg+C stoppen
+2. cd ~/raspberrypi
    git pull
-2. Skript mit Strg+C stoppen
 3. Neu starten mit
     d ~/raspberrypi
     set -a; source .env; set +a
@@ -45,6 +45,9 @@ venv/bin/python gps-versand.py
 
 ## GPS-Skript stoppen
 CTRL + C
+
+## Raspberry Pi herunterfahren
+sudo shutdown now
 
 # GPS-Tracker
 mkdir -p ~/gps-tracker && cd ~/gps-tracker
