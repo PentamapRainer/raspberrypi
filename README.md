@@ -34,10 +34,13 @@ git push
 1. Skript mit Strg+C stoppen
 2. cd ~/raspberrypi
    git pull
+4. python3 -m venv .venv
+   source .venv/bin/activate
 3. Neu starten mit
     d ~/raspberrypi
     set -a; source .env; set +a
-    venv/bin/python gps-versand.py
+    venv/bin/python gps-versand-mail.py
+    venv/bin/python foto-versand-mail.py
 
 ## GPS-Skript starten
 cd rasperrypi

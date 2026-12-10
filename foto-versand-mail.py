@@ -13,6 +13,16 @@ from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from email.mime.image import MIMEImage
 
+# Zugangsdaten aus .env im Skriptordner laden
+ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+if os.path.exists(ENV_FILE):
+    with open(ENV_FILE) as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, value = line.split("=", 1)
+                os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
 # Kamera Einstellungen
 CAMERA_ENABLED = True
 IMAGE_WIDTH = 1920        # kleiner = weniger Datenverbrauch (z. B. 1280 x 720)
