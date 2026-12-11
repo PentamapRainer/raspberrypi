@@ -104,7 +104,7 @@ fix_type = None      # GSA: 2 = 2D-Fix, 3 = 3D-Fix
 pdop = None
 vdop = None
 gps_time_utc = None  # Uhrzeit laut GPS (aus RMC)
-gps_clock = None     # (GPS-Zeit als datetime UTC, time.monotonic() beim Empfang) für now()
+gps_clock = None     # (GPS-Zeit als datetime UTC, time.monotonic() beim Empfang) für local_now()
 clock_source = None  # zuletzt verwendete Uhr: "System" oder "GPS" (für die Meldung beim Wechsel)
 
 # Weicht die Systemuhr mehr als so viele Sekunden von der GPS-Zeit ab, wird die GPS-Zeit verwendet.
@@ -408,7 +408,7 @@ def write_exif_gps(path, utc_time, course, view_dir):
         return False
 
 
-def now():
+def local_now():
     """Aktuelle Zeit (mit lokaler Zeitzone): Systemuhr, solange sie stimmt, sonst GPS-Zeit.
     Gibt (datetime, Quelle) zurück, Quelle = "System" oder "GPS"."""
     global clock_source
@@ -440,7 +440,7 @@ def cpu_temperature():
 
 def create_record(trigger_text, record_no, moved_m):
     """Macht Foto + JSON-Datei in der lokalen Warteschlange."""
-    now_local, time_source = now()
+    now_local, time_source = local_now()
     lat_str = f"{latitude:.5f}"
     lon_str = f"{longitude:.5f}"
     base = f"gps_{now_local:%Y%m%d_%H%M%S}_{lat_str}_{lon_str}"
@@ -565,7 +565,7 @@ def write_status_file():
     fix = latitude is not None and last_fix_time is not None and time.time() - last_fix_time < 10
     status = {
         "geraet": socket.gethostname(),
-        "zeit": now()[0].isoformat(timespec="seconds"),
+        "zeit": local_now()[0].isoformat(timespec="seconds"),
         "zeit_quelle": clock_source,
         "gestartet": started_at,
         "einstellungen_version": config_version,
@@ -666,7 +666,7 @@ def upload_pending():
         records = sum(1 for _, is_json in uploaded if is_json)
         if records:
             print(f"Hochgeladen: {records} Datensatz/-sätze nach {REMOTE_DIR}/")
-        last_upload_at = now()[0].isoformat(timespec="seconds")
+        last_upload_at = local_now()[0].isoformat(timespec="seconds")
 
     # Neue Einstellung übernehmen und lokal für den nächsten Start behalten
     if os.path.exists(download):
@@ -847,7 +847,7 @@ try:
                 print(f"{pending} Datensatz/-sätze warten auf Upload (keine Verbindung?).")
 
             last_record = time.time()
-            last_record_at = now()[0].isoformat(timespec="seconds")
+            last_record_at = local_now()[0].isoformat(timespec="seconds")
             last_sent_lat = latitude
             last_sent_lon = longitude
 
