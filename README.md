@@ -26,11 +26,14 @@ source .venv/bin/activate
 ## Repository auf den Rasperry clonen
 git clone https://github.com/PentamapRainer/raspberrypi.git
 
-## Änderungen vom Mac auf GIT pushen
+## Änderungen vom Mac auf GitHub pushen
 git commit -m "..."
 git push
 
-## Änderungen auf dem Mac pullen
+## Änderungen auf den Pi holen
+cd ~/raspberrypi && git pull && sudo systemctl restart gps-foto
+
+## Änderungen auf dem Pi pullen - Langversion
 1. Skript mit Strg+C stoppen
 2. cd ~/raspberrypi
    git pull
@@ -43,6 +46,8 @@ git push
     venv/bin/python gps-versand-mail.py
     venv/bin/python foto-versand-mail.py
     venv/bin/python foto-versand-storagebox.py
+
+
 
 ## GPS-Skript starten
 cd rasperrypi
