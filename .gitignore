@@ -3,6 +3,7 @@
 .venv/
 venv/
 __pycache__/
+*.pyc
 upload-queue/
 gps-config.json
 gps-config.json.download
