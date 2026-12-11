@@ -43,7 +43,10 @@ REMOTE_CONFIG_FILE = "gps-config.json"
 # Lokale Warteschlange: Fotos bleiben hier, bis der Upload geklappt hat
 QUEUE_DIR = os.path.join(SCRIPT_DIR, "upload-queue")
 LOCAL_CONFIG_FILE = os.path.join(SCRIPT_DIR, "gps-config.json")
-LOCAL_STATUS_FILE = os.path.join(SCRIPT_DIR, ".status.json")
+# Kurzlebige Dateien in den Arbeitsspeicher statt auf die SD-Karte (schont die Karte)
+RAM_DIR = "/dev/shm" if os.path.isdir("/dev/shm") else SCRIPT_DIR
+LOCAL_STATUS_FILE = os.path.join(RAM_DIR, "gps-foto-status.json")
+CAMERA_META_FILE = os.path.join(RAM_DIR, "gps-foto-kamera-meta.json")
 
 # Kamera Einstellungen
 CAMERA_ENABLED = True
@@ -290,7 +293,7 @@ def capture_image(path):
         print("Kamera Fehler: rpicam-still nicht gefunden")
         return False, None
 
-    meta_file = path + ".meta.json"
+    meta_file = CAMERA_META_FILE
     args = [
         cmd, "-n",                 # ohne Vorschaufenster
         "-t", "2000",              # 2 s für Belichtung und Autofokus
@@ -438,6 +441,67 @@ def cpu_temperature():
         return None
 
 
+def fsync_file(path):
+    """Zwingt das Betriebssystem, die Datei jetzt auf die SD-Karte zu schreiben."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_json_atomic(path, data):
+    """Schreibt erst eine .tmp-Datei und benennt sie dann um. Bei Stromausfall gibt es
+    danach entweder die alte/keine Datei oder die vollständige neue, nie eine halbe."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    fsync_file(os.path.dirname(path))   # auch die Umbenennung festschreiben
+
+
+def is_record_json(name):
+    return name.startswith("gps_") and name.endswith(".json") and ".jpg." not in name
+
+
+def cleanup_queue():
+    """Räumt beim Start auf, was ein Stromausfall mitten in einer Aufnahme hinterlassen hat:
+    halbe .tmp-Dateien, Fotos ohne JSON (Aufnahme nicht fertig) und unlesbare JSON-Dateien."""
+    if not os.path.isdir(QUEUE_DIR):
+        return
+    removed = 0
+    for day in os.listdir(QUEUE_DIR):
+        day_dir = os.path.join(QUEUE_DIR, day)
+        if not os.path.isdir(day_dir):
+            continue
+        # 1. Durchgang: alles außer Fotos prüfen (JSON lesbar? sonst weg, ebenso .tmp usw.)
+        for name in os.listdir(day_dir):
+            if name.endswith(".jpg"):
+                continue
+            path = os.path.join(day_dir, name)
+            ok = False
+            if is_record_json(name):
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        json.load(f)
+                    ok = True
+                except Exception:
+                    pass
+            if not ok:
+                os.remove(path)
+                removed += 1
+        # 2. Durchgang: Fotos ohne (gültige) JSON gehören zu keiner fertigen Aufnahme
+        names = set(os.listdir(day_dir))
+        for name in names:
+            if name.endswith(".jpg") and name[:-4] + ".json" not in names:
+                os.remove(os.path.join(day_dir, name))
+                removed += 1
+    if removed:
+        print(f"Aufgeräumt: {removed} unvollständige Datei(en) vom letzten Stromausfall entfernt")
+
+
 def create_record(trigger_text, record_no, moved_m):
     """Macht Foto + JSON-Datei in der lokalen Warteschlange."""
     now_local, time_source = local_now()
@@ -510,9 +574,11 @@ def create_record(trigger_text, record_no, moved_m):
         "google_maps": f"https://www.google.com/maps?q={lat_str},{lon_str}",
     }
 
-    # JSON zuletzt schreiben: ist sie da, ist der Datensatz vollständig
-    with open(json_file, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    # Foto sicher auf die Karte bringen, dann JSON zuletzt schreiben:
+    # ist sie da, ist der Datensatz vollständig – auch nach einem Stromausfall
+    if has_image:
+        fsync_file(image_file)
+    write_json_atomic(json_file, data)
 
     print(f"Gespeichert: {base} (Foto: {'ja' if has_image else 'nein'})")
 
@@ -613,7 +679,7 @@ def upload_pending():
             if not os.path.isdir(day_dir):
                 continue
 
-            json_files = sorted(f for f in os.listdir(day_dir) if f.endswith(".json"))
+            json_files = sorted(f for f in os.listdir(day_dir) if is_record_json(f))
             if not json_files:
                 try:
                     os.rmdir(day_dir)
@@ -686,7 +752,7 @@ def count_pending():
         for day in os.listdir(QUEUE_DIR):
             day_dir = os.path.join(QUEUE_DIR, day)
             if os.path.isdir(day_dir):
-                total += sum(1 for f in os.listdir(day_dir) if f.endswith(".json"))
+                total += sum(1 for f in os.listdir(day_dir) if is_record_json(f))
     return total
 
 
@@ -720,7 +786,8 @@ try:
             print("Hinweis: piexif fehlt, Fotos bekommen keine GPS-EXIF-Daten "
                   "(installieren mit: venv/bin/pip install piexif)")
 
-    # Reste vom letzten Lauf hochladen, Einstellung holen, Status melden
+    # Reste vom letzten Lauf aufräumen und hochladen, Einstellung holen, Status melden
+    cleanup_queue()
     pending = upload_pending()
     if pending:
         print(f"{pending} Datensatz/-sätze warten noch auf Upload.")
